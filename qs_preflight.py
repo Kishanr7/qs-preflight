@@ -13,8 +13,18 @@ def object_value(value, label):
     return value
 
 
+def unique_fields(pairs):
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError(f"duplicate JSON field {key!r}")
+        obj[key] = value
+    return obj
+
+
 def load_bundle(path):
     assets = {"dashboard": {}, "dataset": {}, "datasource": {}}
+    id_fields = {"dashboard": "dashboardId", "dataset": "dataSetId", "datasource": "dataSourceId"}
     with ZipFile(path) as archive:
         for member in archive.infolist():
             entry = PurePosixPath(member.filename)
@@ -26,7 +36,10 @@ def load_bundle(path):
             if entry.stem in assets[kind]:
                 raise ValueError(f"duplicate {kind} ID {entry.stem!r}")
             with archive.open(member) as content:
-                assets[kind][entry.stem] = object_value(json.load(content), member.filename)
+                asset = object_value(json.load(content, object_pairs_hook=unique_fields), member.filename)
+            if asset.get(id_fields[kind], entry.stem) != entry.stem:
+                raise ValueError(f"{member.filename} has a conflicting resource ID")
+            assets[kind][entry.stem] = asset
     if not assets["dashboard"]:
         raise ValueError("bundle contains no dashboard definitions")
     return assets
@@ -35,7 +48,8 @@ def load_bundle(path):
 def load_overrides(path, source_ids):
     if path is None:
         return {}
-    payload = object_value(json.loads(path.read_text(encoding="utf-8-sig")), "override file")
+    with path.open(encoding="utf-8-sig") as content:
+        payload = object_value(json.load(content, object_pairs_hook=unique_fields), "override file")
     config = object_value(payload.get("ResourceIdOverrideConfiguration", {}), "resource ID overrides")
     prefix = config.get("PrefixForAllResources", "")
     if not isinstance(prefix, str):
@@ -48,7 +62,9 @@ def load_overrides(path, source_ids):
     for entry in entries:
         entry = object_value(entry, "data source override")
         override_id = entry.get("DataSourceId")
-        if not isinstance(override_id, str) or override_id not in aliases:
+        if not isinstance(override_id, str):
+            raise ValueError("data source override requires a string DataSourceId")
+        if override_id not in aliases:
             raise ValueError(f"override references unknown data source {override_id!r}")
         source_id = aliases[override_id]
         if source_id in overrides:
@@ -64,9 +80,9 @@ def references(node, field):
     if isinstance(node, dict):
         for key, value in node.items():
             if key == field:
-                if not isinstance(value, str) or not value.rsplit("/", 1)[-1]:
-                    raise ValueError(f"{field} must reference a resource")
-                yield value.rsplit("/", 1)[-1]
+                if not isinstance(value, str):
+                    raise ValueError(f"{field} must be a QuickSight ARN")
+                yield value
             else:
                 yield from references(value, field)
     elif isinstance(node, list):
@@ -94,6 +110,22 @@ def manifest_location(source, params):
 def check_bundle(assets, overrides, allowlist):
     checked = 0
     findings = []
+    resource_arns = {}
+
+    def resource_ids(asset, field, kind):
+        ids = set()
+        for arn in references(asset, field):
+            parts = arn.split(":", 5)
+            if len(parts) != 6 or parts[0] != "arn" or parts[2] != "quicksight":
+                raise ValueError(f"{field} must be a QuickSight {kind} ARN")
+            resource_kind, _, resource_id = parts[5].partition("/")
+            if resource_kind != kind or not resource_id or "/" in resource_id:
+                raise ValueError(f"{field} must be a QuickSight {kind} ARN")
+            previous = resource_arns.setdefault((kind, resource_id), arn)
+            if previous != arn:
+                raise ValueError(f"conflicting ARNs for {kind} {resource_id!r}")
+            ids.add(resource_id)
+        return sorted(ids)
 
     def check_dataset(dataset_id, path, ancestors):
         nonlocal checked
@@ -103,7 +135,7 @@ def check_bundle(assets, overrides, allowlist):
             reason = "missing from bundle" if dataset is None else "cyclic dataset reference"
             findings.append(f"{path}: {reason}")
             return
-        for source_id in sorted(set(references(dataset, "dataSourceArn"))):
+        for source_id in resource_ids(dataset, "dataSourceArn", "datasource"):
             source = assets["datasource"].get(source_id)
             source_path = f"{path} -> data source {source_id}"
             if source is None:
@@ -119,11 +151,11 @@ def check_bundle(assets, overrides, allowlist):
                     findings.append(f"{source_path}: unexpected manifest {actual}")
             elif not source.get("type"):
                 findings.append(f"{source_path}: missing data source type")
-        for parent_id in sorted(set(references(dataset, "dataSetArn"))):
+        for parent_id in resource_ids(dataset, "dataSetArn", "dataset"):
             check_dataset(parent_id, path, ancestors | {dataset_id})
 
     for dashboard_id, dashboard in sorted(assets["dashboard"].items()):
-        for dataset_id in sorted(set(references(dashboard, "dataSetArn"))):
+        for dataset_id in resource_ids(dashboard, "dataSetArn", "dataset"):
             check_dataset(dataset_id, f"dashboard {dashboard_id}", set())
     if not checked and not findings:
         findings.append("no dashboard S3 manifest bindings found")

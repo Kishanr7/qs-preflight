@@ -140,3 +140,46 @@ class PreflightTests(unittest.TestCase):
             code = main([str(self.bundle), "--allow-manifest", PROD])
         self.assertEqual(code, 2)
         self.assertIn("File is not a zip file", errors.getvalue())
+
+    def test_cyclic_dataset_fails(self):
+        self.assets["dataset/returns"]["logicalTableMap"] = {
+            "self": {"source": {"dataSetArn": arn("dataset", "returns")}}
+        }
+        code, _, errors = self.run_check(allowed=DEV)
+        self.assertEqual(code, 1)
+        self.assertIn("cyclic dataset reference", errors)
+
+    def test_credentials_only_override_keeps_manifest(self):
+        code, _, errors = self.run_check({
+            "DataSources": [{"DataSourceId": "sales", "Credentials": {"SecretArn": "example"}}]
+        }, allowed=DEV)
+        self.assertEqual((code, errors), (0, ""))
+
+    def test_invalid_s3_override_cannot_fall_back_to_allowed_manifest(self):
+        invalid = override("sales")
+        del invalid["DataSourceParameters"]["S3Parameters"]["ManifestFileLocation"]["Key"]
+        code, _, errors = self.run_check({"DataSources": [invalid]}, allowed=DEV)
+        self.assertEqual(code, 1)
+        self.assertIn("manifest location requires a bucket and key", errors)
+
+    def test_distinct_arns_sharing_a_resource_id_are_ambiguous(self):
+        self.assets["dataset/returns"]["physicalTableMap"]["second"] = {
+            "s3Source": {"dataSourceArn": arn("datasource", "returns").replace("111122223333", "444455556666")}
+        }
+        code, _, errors = self.run_check(allowed=DEV)
+        self.assertEqual(code, 2)
+        self.assertIn("conflicting ARNs for datasource 'returns'", errors)
+
+    def test_bundle_json_rejects_duplicate_fields(self):
+        with ZipFile(self.bundle, "w") as archive:
+            archive.writestr("dashboard/operations.json", '{"definition": {}, "definition": {}}')
+        with redirect_stderr(io.StringIO()) as errors:
+            code = main([str(self.bundle), "--allow-manifest", PROD])
+        self.assertEqual(code, 2)
+        self.assertIn("duplicate JSON field 'definition'", errors.getvalue())
+
+    def test_bundle_rejects_conflicting_resource_id(self):
+        self.assets["datasource/sales"]["dataSourceId"] = "an-unexpected-source"
+        code, _, errors = self.run_check(allowed=DEV)
+        self.assertEqual(code, 2)
+        self.assertIn("has a conflicting resource ID", errors)
